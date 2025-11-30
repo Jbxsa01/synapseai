@@ -1,0 +1,45 @@
+# Miscellaneous
+*.class
+*.log
+*.pyc
+*.swp
+.DS_Store
+.atom/
+.build/
+.buildlog/
+.history
+.svn/
+.swiftpm/
+migrate_working_dir/
+
+# Flutter/Dart
+.dart_tool/
+.packages
+.pub-cache/
+.buildlog/
+build/
+.idea/
+.vscode/
+*.iml
+*.lock
+.flutter-plugins
+.flutter-plugins-dependencies
+.generated/
+android/.gradle/
+pdb.sqlite
+*.log
+
+# macOS
+.DS_Store
+
+# Windows
+Thumbs.db
+
+# IntelliJ / VSCode
+*.ipr
+*.iws
+*.swp
+
+# Firebase or credentials (if any)
+google-services.json
+GoogleService-Info.plist

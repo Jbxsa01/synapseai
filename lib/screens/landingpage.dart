@@ -1,0 +1,677 @@
+import 'package:flutter/material.dart';
+import 'package:google_fonts/google_fonts.dart';
+import 'package:flutter_tts/flutter_tts.dart';
+import 'package:speech_to_text/speech_to_text.dart' as stt;
+import 'package:http/http.dart' as http;
+import 'dart:convert';
+import 'package:flutter/services.dart'; // Clipboard
+import 'package:permission_handler/permission_handler.dart';
+import '../screens/app_drawer.dart';
+
+class LandingPage extends StatefulWidget {
+  const LandingPage({super.key});
+
+  @override
+  State<LandingPage> createState() => _LandingPageState();
+}
+
+class _LandingPageState extends State<LandingPage> with TickerProviderStateMixin {
+  final TextEditingController _controller = TextEditingController();
+  final FlutterTts _tts = FlutterTts();
+  final stt.SpeechToText _speech = stt.SpeechToText();
+
+  bool _listening = false;
+  String _status = 'inactive';
+  static const Color mint = Color(0xFF00C78C);
+
+  // Placeholder user info
+  final String _userFullName = 'Bjane Asmaa';
+  final String _userEmail = 'Bjane.asmaa@gmail.com';
+  final String? _avatarUrl = null;
+
+  // New state
+  bool _isLoading = false;
+  String? _lastReply;
+  int _selectedIndex = 0;
+  final List<Map<String, String>> _history = [];
+  final List<String> _favorites = [];
+
+  // Parameters / models
+  final List<String> _models = ['gpt-4o-mini', 'gpt-4o', 'gpt-3.5-turbo'];
+  String _selectedModel = 'gpt-4o-mini';
+  final List<String> _languages = ['fr_FR', 'en_US'];
+  String _selectedLanguage = 'fr_FR';
+
+  // Anim controllers
+  late final AnimationController _micScaleCtrl;
+
+  @override
+  void initState() {
+    super.initState();
+    _initTts();
+    _micScaleCtrl = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 250),
+      lowerBound: 0.95,
+      upperBound: 1.05,
+    )..value = 1.0;
+  }
+
+  Future<bool> _ensureMicPermission() async {
+    debugPrint('>>> check microphone permission start');
+    final status = await Permission.microphone.status;
+    debugPrint('>>> microphone status before request: $status');
+
+    // déjà autorisé
+    if (status.isGranted) {
+      debugPrint('>>> microphone already granted');
+      return true;
+    }
+
+    // définitivement refusé -> proposer d'ouvrir les paramètres
+    if (status.isPermanentlyDenied) {
+      debugPrint('>>> microphone permanently denied');
+      final openSettings = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: Text('Autorisation du micro', style: GoogleFonts.poppins(fontWeight: FontWeight.w600)),
+          content: Text(
+            'L\'accès au micro est désactivé. Ouvrir les paramètres de l\'application pour autoriser le micro ?',
+            style: GoogleFonts.poppins(),
+          ),
+          actions: [
+            TextButton(onPressed: () => Navigator.of(ctx).pop(false), child: Text('Annuler', style: GoogleFonts.poppins())),
+            TextButton(onPressed: () => Navigator.of(ctx).pop(true), child: Text('Paramètres', style: GoogleFonts.poppins())),
+          ],
+        ),
+      );
+      if (openSettings == true) await openAppSettings();
+      return false;
+    }
+
+    // afficher un bref rationale puis demander
+    final shouldRequest = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text('Autorisation du micro', style: GoogleFonts.poppins(fontWeight: FontWeight.w600)),
+        content: Text(
+          'L\'application a besoin d\'accéder au micro pour la transcription vocale. Autoriser maintenant ?',
+          style: GoogleFonts.poppins(),
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.of(ctx).pop(false), child: Text('Non', style: GoogleFonts.poppins())),
+          TextButton(onPressed: () => Navigator.of(ctx).pop(true), child: Text('Oui', style: GoogleFonts.poppins())),
+        ],
+      ),
+    );
+
+    if (shouldRequest != true) {
+      debugPrint('>>> user declined rationale dialog');
+      return false;
+    }
+
+    // demande runtime
+    final result = await Permission.microphone.request();
+    debugPrint('>>> permission request result: $result');
+
+    if (result.isGranted) {
+      debugPrint('>>> permission granted after request');
+      return true;
+    }
+
+    if (result.isPermanentlyDenied) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Permission micro refusée définitivement. Autorisez-la dans les paramètres.', style: GoogleFonts.poppins())),
+      );
+    } else {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Permission micro refusée.', style: GoogleFonts.poppins())),
+      );
+    }
+
+    return result.isGranted;
+  }
+
+  Future<void> _initTts() async {
+    try {
+      await _tts.setLanguage(_selectedLanguage.replaceAll('_', '-'));
+      await _tts.setSpeechRate(0.5);
+      await _tts.setPitch(1.0);
+    } catch (e) {
+      debugPrint("Erreur TTS init: $e");
+    }
+  }
+
+  Future<void> _speakText(String text) async {
+    if (text.isEmpty) return;
+    try {
+      await _tts.stop();
+      await _tts.speak(text);
+    } catch (e) {
+      debugPrint('TTS error: $e');
+    }
+  }
+
+  Future<String?> _sendToGenAI(String prompt) async {
+    try {
+      final uri = Uri.parse('http://localhost:5000/generate');
+      final res = await http.post(
+        uri,
+        headers: {'Content-Type': 'application/json'},
+        body: jsonEncode({'prompt': prompt, 'model': _selectedModel, 'lang': _selectedLanguage}),
+      );
+      if (res.statusCode == 200) {
+        final map = jsonDecode(res.body) as Map<String, dynamic>;
+        return map['text'] as String?;
+      } else {
+        debugPrint('GenAI error ${res.statusCode}: ${res.body}');
+        return null;
+      }
+    } catch (e) {
+      debugPrint('HTTP error: $e');
+      return null;
+    }
+  }
+
+  Future<void> _submitAndAsk() async {
+    final prompt = _controller.text.trim();
+    if (prompt.isEmpty) return;
+    if (_isLoading) return;
+
+    setState(() {
+      _isLoading = true;
+      _status = 'sending';
+    });
+
+    final reply = await _sendToGenAI(prompt);
+
+    if (reply != null && reply.isNotEmpty) {
+      _history.insert(0, {'prompt': prompt, 'reply': reply, 'time': DateTime.now().toIso8601String()});
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Réponse AI reçue', style: GoogleFonts.poppins())),
+        );
+      }
+      setState(() {
+        _lastReply = reply;
+      });
+      await _speakText(reply);
+    } else {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Aucune réponse du serveur AI', style: GoogleFonts.poppins())),
+        );
+      }
+    }
+
+    if (mounted) {
+      setState(() {
+        _isLoading = false;
+        _status = 'idle';
+      });
+    }
+  }
+
+  // Toggle listening and auto-submit when final result received
+  Future<void> _toggleListening() async {
+    if (_listening) {
+      await _speech.stop();
+      if (mounted) {
+        setState(() {
+          _listening = false;
+          _status = 'stopped';
+        });
+      }
+      _micScaleCtrl.reverse();
+      return;
+    }
+
+    final granted = await _ensureMicPermission();
+    if (!granted) {
+      if (mounted) {
+        setState(() => _status = 'Micro non autorisé');
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Autorisez le micro pour utiliser la reconnaissance vocale', style: GoogleFonts.poppins())),
+        );
+      }
+      return;
+    }
+
+    final available = await _speech.initialize(
+      onStatus: (val) {
+        if (mounted) setState(() => _status = val);
+        if (val == 'done' || val == 'notListening') {
+          if (mounted) setState(() => _listening = false);
+          _micScaleCtrl.reverse();
+        }
+      },
+      onError: (val) {
+        if (mounted) {
+          setState(() {
+            _status = 'error: ${val.errorMsg}';
+            _listening = false;
+          });
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text('Erreur reconnaissance: ${val.errorMsg}', style: GoogleFonts.poppins())),
+          );
+        }
+        _micScaleCtrl.reverse();
+      },
+    );
+
+    if (!available) {
+      if (mounted) setState(() => _status = 'Non disponible (Micro refusé ou indisponible)');
+      return;
+    }
+
+    if (mounted) {
+      setState(() {
+        _listening = true;
+        _status = 'listening';
+      });
+    }
+    _micScaleCtrl.repeat(reverse: true);
+
+    _speech.listen(
+      onResult: (result) {
+        if (!mounted) return;
+        setState(() {
+          _controller.text = result.recognizedWords;
+          _controller.selection = TextSelection.fromPosition(TextPosition(offset: _controller.text.length));
+        });
+
+        // If final result, stop listening and submit automatically
+        try {
+          if (result.finalResult) {
+            // stop listening UI/state
+            _speech.stop();
+            if (mounted) {
+              setState(() {
+                _listening = false;
+                _status = 'stopped';
+              });
+            }
+            _micScaleCtrl.reverse();
+            // submit
+            _submitAndAsk();
+          }
+        } catch (e) {
+          debugPrint('Error handling final result: $e');
+        }
+      },
+      localeId: _selectedLanguage,
+      listenFor: const Duration(seconds: 30),
+      pauseFor: const Duration(seconds: 3),
+      cancelOnError: true,
+      listenMode: stt.ListenMode.confirmation,
+    );
+  }
+
+  @override
+  void dispose() {
+    _tts.stop();
+    _speech.stop();
+    _controller.dispose();
+    _micScaleCtrl.dispose();
+    super.dispose();
+  }
+
+  void _toggleFavorite() {
+    final reply = _lastReply;
+    if (reply == null) return;
+    final exists = _favorites.contains(reply);
+    setState(() {
+      if (exists) {
+        _favorites.remove(reply);
+      } else {
+        _favorites.insert(0, reply);
+      }
+    });
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text(exists ? 'Retiré des favoris' : 'Ajouté aux favoris', style: GoogleFonts.poppins())),
+    );
+  }
+
+  void _copyReply() {
+    final reply = _lastReply;
+    if (reply == null) return;
+    Clipboard.setData(ClipboardData(text: reply));
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(content: Text('Copié dans le presse-papier', style: GoogleFonts.poppins())),
+    );
+  }
+
+  void _removeHistoryAt(int index) {
+    if (index < 0 || index >= _history.length) return;
+    setState(() {
+      _history.removeAt(index);
+    });
+  }
+
+  void _onBottomNavTap(int idx) {
+    setState(() => _selectedIndex = idx);
+  }
+
+  Widget _buildHome() {
+    const serviceName = 'Service Vocal';
+    return Center(
+      child: SingleChildScrollView(
+        padding: const EdgeInsets.symmetric(horizontal: 24.0, vertical: 28),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: <Widget>[
+            const SizedBox(height: 40),
+            CircleAvatar(
+              radius: 52,
+              backgroundColor: mint.withOpacity(0.12),
+              backgroundImage: const AssetImage('assets/avatar.jpg'),
+            ),
+            const SizedBox(height: 18),
+            Text(serviceName, style: GoogleFonts.poppins(fontSize: 22, fontWeight: FontWeight.w700, color: Colors.black87)),
+            const SizedBox(height: 8),
+            Text(
+              'Entrez un texte ou utilisez la transcription vocale',
+              textAlign: TextAlign.center,
+              style: GoogleFonts.poppins(fontSize: 13, color: Colors.grey[600]),
+            ),
+            const SizedBox(height: 18),
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+              decoration: BoxDecoration(
+                color: const Color(0xFFF8F8F8),
+                borderRadius: BorderRadius.circular(12),
+                boxShadow: [BoxShadow(color: Colors.black.withOpacity(0.04), blurRadius: 12, offset: const Offset(0, 6))],
+              ),
+              child: Row(
+                children: <Widget>[
+                  Expanded(
+                    child: ConstrainedBox(
+                      constraints: const BoxConstraints(maxHeight: 150),
+                      child: TextField(
+                        controller: _controller,
+                        maxLines: 5,
+                        style: GoogleFonts.poppins(fontSize: 15, color: Colors.black87),
+                        decoration: InputDecoration(
+                          hintText: 'Saisissez votre texte...',
+                          hintStyle: GoogleFonts.poppins(color: Colors.grey[400]),
+                          border: InputBorder.none,
+                          isDense: true,
+                          contentPadding: const EdgeInsets.symmetric(horizontal: 6, vertical: 6),
+                        ),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  ScaleTransition(
+                    scale: Tween<double>(begin: 1.0, end: 1.05).animate(CurvedAnimation(parent: _micScaleCtrl, curve: Curves.easeInOut)),
+                    child: SizedBox(
+                      width: 52,
+                      height: 52,
+                      child: ElevatedButton(
+                        onPressed: _toggleListening,
+                        style: ElevatedButton.styleFrom(
+                          backgroundColor: _listening ? Colors.redAccent : mint,
+                          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(26)),
+                          padding: EdgeInsets.zero,
+                        ),
+                        child: Icon(_listening ? Icons.stop : Icons.mic, color: Colors.white, size: 26),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 12),
+            AnimatedSwitcher(
+              duration: const Duration(milliseconds: 350),
+              switchInCurve: Curves.easeOutCubic,
+              child: _lastReply == null
+                  ? SizedBox(
+                      key: const ValueKey('empty'),
+                      width: double.infinity,
+                      child: Text('Pas encore de réponse', textAlign: TextAlign.center, style: GoogleFonts.poppins(color: Colors.grey[500])),
+                    )
+                  : Container(
+                      key: ValueKey(_lastReply),
+                      width: double.infinity,
+                      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 12),
+                      decoration: BoxDecoration(
+                        color: Colors.grey[50],
+                        borderRadius: BorderRadius.circular(10),
+                        border: Border.all(color: Colors.grey.withOpacity(0.12)),
+                      ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: <Widget>[
+                          Text('Réponse AI', style: GoogleFonts.poppins(fontWeight: FontWeight.w600)),
+                          const SizedBox(height: 8),
+                          Text(_lastReply ?? '', style: GoogleFonts.poppins(fontSize: 14)),
+                          const SizedBox(height: 8),
+                          Row(
+                            mainAxisAlignment: MainAxisAlignment.end,
+                            children: <Widget>[
+                              IconButton(onPressed: _copyReply, icon: const Icon(Icons.copy, size: 20), tooltip: 'Copier'),
+                              IconButton(
+                                onPressed: _toggleFavorite,
+                                icon: Icon(
+                                  (_lastReply != null && _favorites.contains(_lastReply)) ? Icons.favorite : Icons.favorite_border,
+                                  color: (_lastReply != null && _favorites.contains(_lastReply)) ? Colors.redAccent : null,
+                                ),
+                                tooltip: 'Favoris',
+                              ),
+                              IconButton(onPressed: () => _speakText(_lastReply ?? ''), icon: const Icon(Icons.play_arrow, size: 20), tooltip: 'Écouter'),
+                            ],
+                          ),
+                        ],
+                      ),
+                    ),
+            ),
+            const SizedBox(height: 12),
+            Text('Statut: $_status', style: GoogleFonts.poppins(color: Colors.grey[600], fontSize: 12)),
+            const SizedBox(height: 14),
+            Center(
+              child: ElevatedButton(
+                onPressed: _isLoading ? null : _submitAndAsk,
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: Colors.black87,
+                  padding: const EdgeInsets.symmetric(vertical: 14, horizontal: 36),
+                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+                ),
+                child: _isLoading
+                    ? Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: <Widget>[
+                          SizedBox(width: 18, height: 18, child: CircularProgressIndicator(color: Colors.white, strokeWidth: 2)),
+                          const SizedBox(width: 12),
+                          Text('Envoi...', style: GoogleFonts.poppins(color: Colors.white, fontWeight: FontWeight.w600)),
+                        ],
+                      )
+                    : Text('Transcription / Envoyer', style: GoogleFonts.poppins(color: Colors.white, fontWeight: FontWeight.w600)),
+              ),
+            ),
+            const SizedBox(height: 24),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildHistory() {
+    if (_history.isEmpty) {
+      return Center(child: Text('Aucun historique', style: GoogleFonts.poppins(color: Colors.grey[600])));
+    }
+    return ListView.separated(
+      padding: const EdgeInsets.all(12),
+      itemCount: _history.length,
+      separatorBuilder: (_, __) => const SizedBox(height: 8),
+      itemBuilder: (context, i) {
+        final item = _history[i];
+        return Dismissible(
+          key: ValueKey(item['time'] ?? i.toString()),
+          direction: DismissDirection.endToStart,
+          onDismissed: (_) => _removeHistoryAt(i),
+          background: Container(
+            color: Colors.redAccent,
+            alignment: Alignment.centerRight,
+            padding: const EdgeInsets.only(right: 20),
+            child: const Icon(Icons.delete, color: Colors.white),
+          ),
+          child: Card(
+            elevation: 2,
+            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+            child: ListTile(
+              title: Text(item['prompt'] ?? '', style: GoogleFonts.poppins(fontWeight: FontWeight.w600)),
+              subtitle: Text(item['reply'] ?? '', maxLines: 3, overflow: TextOverflow.ellipsis),
+              trailing: IconButton(
+                icon: const Icon(Icons.play_arrow),
+                onPressed: () => _speakText(item['reply'] ?? ''),
+              ),
+              onTap: () {
+                setState(() {
+                  _controller.text = item['prompt'] ?? '';
+                  _lastReply = item['reply'];
+                  _selectedIndex = 0;
+                });
+              },
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+  Widget _buildSettings() {
+    return Padding(
+      padding: const EdgeInsets.all(16.0),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: <Widget>[
+          Text('Paramètres', style: GoogleFonts.poppins(fontSize: 20, fontWeight: FontWeight.w700)),
+          const SizedBox(height: 20),
+          Text('Langue vocale', style: GoogleFonts.poppins(fontWeight: FontWeight.w600)),
+          const SizedBox(height: 8),
+          DropdownButtonFormField<String>(
+            value: _selectedLanguage,
+            items: _languages.map((l) => DropdownMenuItem(value: l, child: Text(l))).toList(),
+            onChanged: (v) {
+              if (v == null) return;
+              setState(() => _selectedLanguage = v);
+              _initTts();
+              ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Langue: $v', style: GoogleFonts.poppins())));
+            },
+            decoration: const InputDecoration(border: OutlineInputBorder(), isDense: true, contentPadding: EdgeInsets.symmetric(horizontal: 12, vertical: 12)),
+          ),
+          const SizedBox(height: 20),
+          Text('Infos', style: GoogleFonts.poppins(fontWeight: FontWeight.w600)),
+          const SizedBox(height: 8),
+          Text('Modèle actuel: $_selectedModel\nLangue: $_selectedLanguage', style: GoogleFonts.poppins(color: Colors.grey[700])),
+        ],
+      ),
+    );
+  }
+
+  // New Models page
+  Widget _buildModels() {
+    return Padding(
+      padding: const EdgeInsets.all(16.0),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text('Models', style: GoogleFonts.poppins(fontSize: 20, fontWeight: FontWeight.w700)),
+          const SizedBox(height: 12),
+          Text('Choisir le modèle AI', style: GoogleFonts.poppins(fontWeight: FontWeight.w600)),
+          const SizedBox(height: 8),
+          ..._models.map((m) {
+            return RadioListTile<String>(
+              title: Text(m),
+              value: m,
+              groupValue: _selectedModel,
+              onChanged: (v) {
+                if (v == null) return;
+                setState(() => _selectedModel = v);
+                ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Modèle sélectionné: $v', style: GoogleFonts.poppins())));
+              },
+            );
+          }).toList(),
+          const SizedBox(height: 8),
+          ElevatedButton.icon(
+            onPressed: () {
+              // quick demo: show favorites count
+              ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Favoris: ${_favorites.length}', style: GoogleFonts.poppins())));
+            },
+            icon: const Icon(Icons.favorite),
+            label: Text('Voir favoris', style: GoogleFonts.poppins()),
+          ),
+        ],
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final pages = <Widget>[
+      _buildHome(),
+      _buildHistory(),
+      _buildSettings(),
+      _buildModels(),
+    ];
+
+    return Scaffold(
+      backgroundColor: Colors.white,
+      drawer: AppDrawer(
+        fullName: _userFullName,
+        email: _userEmail,
+        avatarUrl: _avatarUrl,
+        onNavigate: (route) {
+          if (route == 'vocal_assistant') Navigator.pop(context);
+        },
+      ),
+      appBar: AppBar(
+        backgroundColor: Colors.transparent,
+        elevation: 0,
+        leading: Builder(
+          builder: (context) => IconButton(
+            icon: const Icon(Icons.menu, color: Colors.black87),
+            onPressed: () => Scaffold.of(context).openDrawer(),
+          ),
+        ),
+        title: Text('Service Vocal', style: GoogleFonts.poppins(color: Colors.black87, fontWeight: FontWeight.w600)),
+      ),
+      body: AnimatedSwitcher(
+        duration: const Duration(milliseconds: 350),
+        child: IndexedStack(index: _selectedIndex, children: pages),
+        transitionBuilder: (child, anim) => FadeTransition(
+          opacity: anim,
+          child: SlideTransition(
+            position: Tween<Offset>(begin: const Offset(0.0, 0.05), end: Offset.zero).animate(anim),
+            child: child,
+          ),
+        ),
+      ),
+      bottomNavigationBar: BottomNavigationBar(
+        currentIndex: _selectedIndex,
+        onTap: _onBottomNavTap,
+        items: const <BottomNavigationBarItem>[
+          BottomNavigationBarItem(icon: Icon(Icons.home), label: 'Accueil'),
+          BottomNavigationBarItem(icon: Icon(Icons.history), label: 'Historique'),
+          BottomNavigationBarItem(icon: Icon(Icons.settings), label: 'Paramètres'),
+          BottomNavigationBarItem(icon: Icon(Icons.smart_toy), label: 'Models'),
+        ],
+        type: BottomNavigationBarType.fixed,
+      ),
+      floatingActionButton: _selectedIndex == 1 && _history.isNotEmpty
+          ? FloatingActionButton.extended(
+              onPressed: () {
+                setState(() {
+                  _history.clear();
+                });
+                ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Historique vidé', style: GoogleFonts.poppins())));
+              },
+              label: Text('Vider', style: GoogleFonts.poppins()),
+              icon: const Icon(Icons.delete_forever),
+              backgroundColor: Colors.redAccent,
+            )
+          : null,
+    );
+  }
+}

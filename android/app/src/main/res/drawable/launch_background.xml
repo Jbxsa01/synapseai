@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Modify this file to customize your launch splash screen -->
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- fond blanc -->
+    <item android:drawable="@android:color/white" />
+
+    <!-- logo agrandi pour occuper la zone (100%) et centré -->
+    <item>
+        <scale
+            android:drawable="@drawable/launch_logo"
+            android:scaleGravity="center"
+            android:scaleWidth="100%"
+            android:scaleHeight="100%"
+            android:useIntrinsicSizeAsMinimum="false" />
+    </item>
+</layer-list>
