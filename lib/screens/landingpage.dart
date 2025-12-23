@@ -7,6 +7,9 @@ import 'dart:convert';
 import 'package:flutter/services.dart'; // Clipboard
 import 'package:permission_handler/permission_handler.dart';
 import '../screens/app_drawer.dart';
+import 'login.dart';
+import '../services/auth_service.dart';
+import 'package:firebase_auth/firebase_auth.dart';
 
 class LandingPage extends StatefulWidget {
   const LandingPage({super.key});
@@ -24,10 +27,10 @@ class _LandingPageState extends State<LandingPage> with TickerProviderStateMixin
   String _status = 'inactive';
   static const Color mint = Color(0xFF00C78C);
 
-  // Placeholder user info
-  final String _userFullName = 'Bjane Asmaa';
-  final String _userEmail = 'Bjane.asmaa@gmail.com';
-  final String? _avatarUrl = null;
+  // Placeholder user info (editable)
+  String _userFullName = 'Bjane Asmaa';
+  String _userEmail = 'Bjane.asmaa@gmail.com';
+  String? _avatarUrl = null;
 
   // New state
   bool _isLoading = false;
@@ -41,6 +44,12 @@ class _LandingPageState extends State<LandingPage> with TickerProviderStateMixin
   String _selectedModel = 'gpt-4o-mini';
   final List<String> _languages = ['fr_FR', 'en_US'];
   String _selectedLanguage = 'fr_FR';
+
+  // Settings state
+  bool _notificationsEnabled = true;
+  bool _useTts = true;
+  bool _isDarkTheme = false;
+  String _password = 'changeme'; // placeholder for simulation
 
   // Anim controllers
   late final AnimationController _micScaleCtrl;
@@ -540,6 +549,183 @@ class _LandingPageState extends State<LandingPage> with TickerProviderStateMixin
     );
   }
 
+  Future<bool> _showUpdateProfileDialog() async {
+    final nameCtrl = TextEditingController(text: _userFullName);
+    final emailCtrl = TextEditingController(text: _userEmail);
+    final formKey = GlobalKey<FormState>();
+
+    final result = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text('Mettre à jour le profil', style: GoogleFonts.poppins(fontWeight: FontWeight.w600)),
+        content: Form(
+          key: formKey,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              TextFormField(
+                controller: nameCtrl,
+                decoration: InputDecoration(labelText: 'Nom', border: const OutlineInputBorder()),
+                validator: (v) => (v == null || v.trim().isEmpty) ? 'Entrez un nom' : null,
+              ),
+              const SizedBox(height: 12),
+              TextFormField(
+                controller: emailCtrl,
+                decoration: InputDecoration(labelText: 'Email', border: const OutlineInputBorder()),
+                validator: (v) => (v == null || !v.contains('@')) ? 'Entrez un email valide' : null,
+              ),
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.of(ctx).pop(false), child: Text('Annuler', style: GoogleFonts.poppins())),
+          ElevatedButton(
+            onPressed: () async {
+              if (!(formKey.currentState?.validate() ?? false)) return;
+              try {
+                await AuthService().updateProfile(name: nameCtrl.text.trim(), email: emailCtrl.text.trim());
+                if (!mounted) return;
+                setState(() {
+                  _userFullName = nameCtrl.text.trim();
+                  _userEmail = emailCtrl.text.trim();
+                });
+                Navigator.of(ctx).pop(true);
+                ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Profil mis à jour', style: GoogleFonts.poppins())));
+              } on FirebaseAuthException catch (e) {
+                ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(e.message ?? 'Erreur')));
+              } catch (_) {
+                ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Erreur inconnue')));
+              }
+            },
+            child: Text('Enregistrer', style: GoogleFonts.poppins()),
+          ),
+        ],
+      ),
+    );
+
+    nameCtrl.dispose();
+    emailCtrl.dispose();
+    return result == true;
+  }
+
+  Future<void> _confirmDeleteAccount() async {
+    final pwdCtrl = TextEditingController();
+    final formKey = GlobalKey<FormState>();
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text('Supprimer le compte', style: GoogleFonts.poppins(fontWeight: FontWeight.w600)),
+        content: Form(
+          key: formKey,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Text('Entrez votre mot de passe pour confirmer la suppression', style: GoogleFonts.poppins()),
+              const SizedBox(height: 8),
+              TextFormField(
+                controller: pwdCtrl,
+                obscureText: true,
+                decoration: const InputDecoration(border: OutlineInputBorder(), labelText: 'Mot de passe'),
+                validator: (v) => (v == null || v.isEmpty) ? 'Mot de passe requis' : null,
+              ),
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.of(ctx).pop(false), child: Text('Annuler', style: GoogleFonts.poppins())),
+          ElevatedButton(
+            style: ElevatedButton.styleFrom(backgroundColor: Colors.red),
+            onPressed: () {
+              if (!(formKey.currentState?.validate() ?? false)) return;
+              Navigator.of(ctx).pop(true);
+            },
+            child: Text('Supprimer', style: GoogleFonts.poppins()),
+          ),
+        ],
+      ),
+    );
+
+    if (confirmed == true) {
+      try {
+        await AuthService().deleteAccount(pwdCtrl.text);
+        if (!mounted) return;
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Compte supprimé', style: GoogleFonts.poppins())));
+        Navigator.of(context).pushReplacement(MaterialPageRoute(builder: (_) => const Login()));
+      } on FirebaseAuthException catch (e) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(e.message ?? 'Erreur')));
+      } catch (_) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Erreur suppression')));
+      }
+    }
+    pwdCtrl.dispose();
+  }
+
+  Future<bool> _showChangePasswordDialog() async {
+    final currentCtrl = TextEditingController();
+    final newCtrl = TextEditingController();
+    final confirmCtrl = TextEditingController();
+    final formKey = GlobalKey<FormState>();
+
+    final changed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text('Changer le mot de passe', style: GoogleFonts.poppins(fontWeight: FontWeight.w600)),
+        content: Form(
+          key: formKey,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              TextFormField(
+                controller: currentCtrl,
+                decoration: InputDecoration(labelText: 'Mot de passe actuel', border: const OutlineInputBorder()),
+                obscureText: true,
+                validator: (v) => (v == null || v.isEmpty) ? 'Entrez le mot de passe actuel' : null,
+              ),
+              const SizedBox(height: 10),
+              TextFormField(
+                controller: newCtrl,
+                decoration: InputDecoration(labelText: 'Nouveau mot de passe', border: const OutlineInputBorder()),
+                obscureText: true,
+                validator: (v) => (v == null || v.length < 6) ? 'Au moins 6 caractères' : null,
+              ),
+              const SizedBox(height: 10),
+              TextFormField(
+                controller: confirmCtrl,
+                decoration: InputDecoration(labelText: 'Confirmer le mot de passe', border: const OutlineInputBorder()),
+                obscureText: true,
+                validator: (v) => (v != newCtrl.text) ? 'Ne correspond pas' : null,
+              ),
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(onPressed: () => Navigator.of(ctx).pop(false), child: Text('Annuler', style: GoogleFonts.poppins())),
+          ElevatedButton(
+            onPressed: () async {
+              if (!(formKey.currentState?.validate() ?? false)) return;
+              try {
+                await AuthService().changePassword(currentCtrl.text, newCtrl.text);
+                if (!mounted) return;
+                Navigator.of(ctx).pop(true);
+                ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Mot de passe mis à jour', style: GoogleFonts.poppins())));
+              } on FirebaseAuthException catch (e) {
+                ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(e.message ?? 'Erreur')));
+              } catch (_) {
+                ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Erreur inconnue')));
+              }
+            },
+            child: Text('Modifier', style: GoogleFonts.poppins()),
+          ),
+        ],
+      ),
+    );
+
+    currentCtrl.dispose();
+    newCtrl.dispose();
+    confirmCtrl.dispose();
+    return changed == true;
+  }
+
   Widget _buildSettings() {
     return Padding(
       padding: const EdgeInsets.all(16.0),
@@ -548,6 +734,64 @@ class _LandingPageState extends State<LandingPage> with TickerProviderStateMixin
         children: <Widget>[
           Text('Paramètres', style: GoogleFonts.poppins(fontSize: 20, fontWeight: FontWeight.w700)),
           const SizedBox(height: 20),
+          Text('Compte', style: GoogleFonts.poppins(fontWeight: FontWeight.w600)),
+          const SizedBox(height: 8),
+          Card(
+            elevation: 1,
+            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
+            child: ListTile(
+              leading: _avatarUrl == null
+                  ? CircleAvatar(child: Text(_userFullName.isNotEmpty ? _userFullName[0] : '?'))
+                  : CircleAvatar(backgroundImage: NetworkImage(_avatarUrl!)),
+              title: Text(_userFullName, style: GoogleFonts.poppins(fontWeight: FontWeight.w600)),
+              subtitle: Text(_userEmail, style: GoogleFonts.poppins(color: Colors.grey[700])),
+            ),
+          ),
+          const SizedBox(height: 12),
+          ElevatedButton.icon(
+            onPressed: _showUpdateProfileDialog,
+            icon: const Icon(Icons.edit),
+            label: Text('Mettre à jour le profil', style: GoogleFonts.poppins()),
+          ),
+          const SizedBox(height: 8),
+          ElevatedButton.icon(
+            onPressed: _showChangePasswordDialog,
+            icon: const Icon(Icons.lock_outline),
+            label: Text('Changer le mot de passe', style: GoogleFonts.poppins()),
+          ),
+          const SizedBox(height: 8),
+          OutlinedButton.icon(
+            onPressed: _confirmDeleteAccount,
+            icon: const Icon(Icons.delete, color: Colors.red),
+            label: Text('Supprimer le compte', style: GoogleFonts.poppins()),
+            style: OutlinedButton.styleFrom(foregroundColor: Colors.red),
+          ),
+          const SizedBox(height: 20),
+          const SizedBox(height: 12),
+          Text('Préférences', style: GoogleFonts.poppins(fontWeight: FontWeight.w600)),
+          const SizedBox(height: 8),
+          SwitchListTile(
+            title: Text('Notifications', style: GoogleFonts.poppins()),
+            value: _notificationsEnabled,
+            onChanged: (v) => setState(() => _notificationsEnabled = v),
+          ),
+          SwitchListTile(
+            title: Text('Synthèse vocale (TTS)', style: GoogleFonts.poppins()),
+            value: _useTts,
+            onChanged: (v) {
+              setState(() => _useTts = v);
+              ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('TTS ${v ? 'activée' : 'désactivée'}', style: GoogleFonts.poppins())));
+            },
+          ),
+          SwitchListTile(
+            title: Text('Thème sombre (simulation)', style: GoogleFonts.poppins()),
+            value: _isDarkTheme,
+            onChanged: (v) {
+              setState(() => _isDarkTheme = v);
+              ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Thème ${v ? 'sombre' : 'clair'} (simulation)', style: GoogleFonts.poppins())));
+            },
+          ),
+          const SizedBox(height: 8),
           Text('Langue vocale', style: GoogleFonts.poppins(fontWeight: FontWeight.w600)),
           const SizedBox(height: 8),
           DropdownButtonFormField<String>(
@@ -561,10 +805,10 @@ class _LandingPageState extends State<LandingPage> with TickerProviderStateMixin
             },
             decoration: const InputDecoration(border: OutlineInputBorder(), isDense: true, contentPadding: EdgeInsets.symmetric(horizontal: 12, vertical: 12)),
           ),
-          const SizedBox(height: 20),
+          const SizedBox(height: 12),
           Text('Infos', style: GoogleFonts.poppins(fontWeight: FontWeight.w600)),
           const SizedBox(height: 8),
-          Text('Modèle actuel: $_selectedModel\nLangue: $_selectedLanguage', style: GoogleFonts.poppins(color: Colors.grey[700])),
+          Text('Modèle actuel: $_selectedModel', style: GoogleFonts.poppins(color: Colors.grey[700])),
         ],
       ),
     );

@@ -2,6 +2,8 @@ import 'package:flutter/material.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'signup.dart';
 import 'landingpage.dart';
+import '../services/auth_service.dart';
+import 'package:firebase_auth/firebase_auth.dart';
 
 class Login extends StatefulWidget {
   const Login({super.key});
@@ -75,10 +77,17 @@ class _LoginState extends State<Login> {
     if (!_formKey.currentState!.validate()) return;
     if (_loading) return;
     setState(() => _loading = true);
-    await Future.delayed(const Duration(milliseconds: 700)); // simulate auth
-    if (!mounted) return;
-    setState(() => _loading = false);
-    Navigator.of(context).pushReplacement(MaterialPageRoute(builder: (_) => const LandingPage()));
+    try {
+      await AuthService().signIn(_emailCtrl.text.trim(), _passCtrl.text);
+      if (!mounted) return;
+      Navigator.of(context).pushReplacement(MaterialPageRoute(builder: (_) => const LandingPage()));
+    } on FirebaseAuthException catch (e) {
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(e.message ?? 'Erreur')));
+    } catch (e) {
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Erreur inconnue')));
+    } finally {
+      if (mounted) setState(() => _loading = false);
+    }
   }
 
   // Helper google icon: prefer asset 'assets/google_logo.png', fallback to simple 'G' avatar

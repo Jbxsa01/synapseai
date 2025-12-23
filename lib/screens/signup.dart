@@ -1,6 +1,8 @@
 import 'package:flutter/material.dart';
 import 'package:google_fonts/google_fonts.dart';
 import 'login.dart';
+import '../services/auth_service.dart';
+import 'package:firebase_auth/firebase_auth.dart';
 
 class Signup extends StatefulWidget {
   const Signup({super.key});
@@ -57,12 +59,22 @@ class _SignupState extends State<Signup> {
     }
     if (_loading) return;
     setState(() => _loading = true);
-    await Future.delayed(const Duration(milliseconds: 900)); // simulate backend
-    if (!mounted) return;
-    setState(() => _loading = false);
-    // After successful register, go to Login
-    Navigator.of(context).pushReplacement(MaterialPageRoute(builder: (_) => const Login()));
-    ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Compte créé (simulation). Connectez-vous.')));
+    print('DEBUG: _register start email=${_emailCtrl.text}');
+    try {
+      await AuthService().signUp(_nameCtrl.text.trim(), _emailCtrl.text.trim(), _passCtrl.text);
+      print('DEBUG: signUp returned successfully');
+      if (!mounted) return;
+      Navigator.of(context).pushReplacement(MaterialPageRoute(builder: (_) => const Login()));
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Compte créé. Connectez-vous.')));
+    } on FirebaseAuthException catch (e) {
+      print('DEBUG: signUp FirebaseAuthException: ${e.code} ${e.message}');
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(e.message ?? 'Erreur')));
+    } catch (e) {
+      print('DEBUG: signUp unknown error: $e');
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Erreur inconnue')));
+    } finally {
+      if (mounted) setState(() => _loading = false);
+    }
   }
 
   @override
