@@ -4,12 +4,17 @@ import 'package:flutter_tts/flutter_tts.dart';
 import 'package:speech_to_text/speech_to_text.dart' as stt;
 import 'package:http/http.dart' as http;
 import 'dart:convert';
+import 'package:flutter_dotenv/flutter_dotenv.dart';
+import 'dart:io';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart'; // Clipboard
 import 'package:permission_handler/permission_handler.dart';
 import '../screens/app_drawer.dart';
 import 'login.dart';
 import '../services/auth_service.dart';
 import 'package:firebase_auth/firebase_auth.dart';
+import 'model_detail.dart';
+import 'rag_page.dart';
 
 class LandingPage extends StatefulWidget {
   const LandingPage({super.key});
@@ -35,6 +40,8 @@ class _LandingPageState extends State<LandingPage> with TickerProviderStateMixin
   // New state
   bool _isLoading = false;
   String? _lastReply;
+  String? _lastAiError;
+  // runtime API key removed — we use local server (Cohere) only
   int _selectedIndex = 0;
   final List<Map<String, String>> _history = [];
   final List<String> _favorites = [];
@@ -61,8 +68,6 @@ class _LandingPageState extends State<LandingPage> with TickerProviderStateMixin
     _micScaleCtrl = AnimationController(
       vsync: this,
       duration: const Duration(milliseconds: 250),
-      lowerBound: 0.95,
-      upperBound: 1.05,
     )..value = 1.0;
   }
 
@@ -161,23 +166,83 @@ class _LandingPageState extends State<LandingPage> with TickerProviderStateMixin
     }
   }
 
-  Future<String?> _sendToGenAI(String prompt) async {
-    try {
-      final uri = Uri.parse('http://localhost:5000/generate');
-      final res = await http.post(
-        uri,
-        headers: {'Content-Type': 'application/json'},
-        body: jsonEncode({'prompt': prompt, 'model': _selectedModel, 'lang': _selectedLanguage}),
-      );
-      if (res.statusCode == 200) {
-        final map = jsonDecode(res.body) as Map<String, dynamic>;
-        return map['text'] as String?;
+  String _cleanReplyText(String raw) {
+    if (raw.isEmpty) return raw;
+    var s = raw;
+    // If the response includes structured reprs like text="..." extract that
+      // Try simple extraction of a quoted text= field (avoid complex regex issues)
+      String? extracted;
+      final idxDouble = s.indexOf('text="');
+      if (idxDouble != -1) {
+        final start = idxDouble + 6; // length of text="
+        final end = s.indexOf('"', start);
+        if (end > start) extracted = s.substring(start, end);
       } else {
-        debugPrint('GenAI error ${res.statusCode}: ${res.body}');
+        final idxSingle = s.indexOf("text='");
+        if (idxSingle != -1) {
+          final start = idxSingle + 6; // length of text='
+          final end = s.indexOf("'", start);
+          if (end > start) extracted = s.substring(start, end);
+        }
+      }
+      if (extracted != null && extracted.isNotEmpty) {
+        s = extracted.trim();
+    }
+    // Remove common noisy tokens and markdown
+    s = s.replaceAll('***', '');
+    s = s.replaceAll('___', '');
+    s = s.replaceAll('**', '');
+    s = s.replaceAll('__', '');
+    // Unescape common newline sequences
+    s = s.replaceAll('\\r\\n', '\n');
+    s = s.replaceAll('\\n', '\n');
+    s = s.replaceAll('\\r', '\n');
+    s = s.replaceAll('\r\n', '\n');
+    s = s.replaceAll('\n\n\n', '\n\n');
+    // Trim and return first meaningful paragraph
+    s = s.trim();
+    final parts = s.split(RegExp(r'\n{2,}'));
+    return parts.isNotEmpty ? parts.first.trim() : s;
+  }
+
+  Future<String?> _sendToGenAI(String prompt) async {
+    // Use SERVER_URL from .env if provided so device/emulator can reach host.
+    String base = 'http://127.0.0.1:5000';
+    try {
+      final fromEnv = dotenv.env['SERVER_URL'];
+      if (fromEnv != null && fromEnv.isNotEmpty) {
+        base = fromEnv;
+      } else {
+        if (!kIsWeb && Platform.isAndroid) {
+          base = 'http://10.0.2.2:5000';
+        } else {
+          base = 'http://127.0.0.1:5000';
+        }
+      }
+    } catch (_) {
+      // ignore and use defaults
+    }
+
+    final uri = Uri.parse('$base/generate');
+    final body = jsonEncode({'prompt': prompt, 'model': _selectedModel, 'lang': _selectedLanguage});
+    try {
+      final res = await http.post(uri, headers: {'Content-Type': 'application/json'}, body: body).timeout(const Duration(seconds: 12));
+      if (res.statusCode >= 200 && res.statusCode < 300) {
+        final map = jsonDecode(res.body) as Map<String, dynamic>;
+        final text = map['text'] as String? ?? map['output'] as String? ?? null;
+        if (text != null && text.isNotEmpty) return text;
+        _lastAiError = 'Réponse vide du serveur local';
         return null;
       }
+      debugPrint('Local GenAI error ${res.statusCode}: ${res.body}');
+      _lastAiError = 'Serveur local GenAI erreur ${res.statusCode}';
+      return null;
     } catch (e) {
-      debugPrint('HTTP error: $e');
+      debugPrint('Local HTTP error: $e (url: $base)');
+      _lastAiError = 'Impossible de contacter le serveur local';
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Impossible de contacter le serveur local: $e (url: $base)', style: GoogleFonts.poppins())));
+      }
       return null;
     }
   }
@@ -195,20 +260,22 @@ class _LandingPageState extends State<LandingPage> with TickerProviderStateMixin
     final reply = await _sendToGenAI(prompt);
 
     if (reply != null && reply.isNotEmpty) {
-      _history.insert(0, {'prompt': prompt, 'reply': reply, 'time': DateTime.now().toIso8601String()});
+      final cleaned = _cleanReplyText(reply);
+      _history.insert(0, {'prompt': prompt, 'reply': cleaned, 'time': DateTime.now().toIso8601String()});
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(content: Text('Réponse AI reçue', style: GoogleFonts.poppins())),
         );
       }
       setState(() {
-        _lastReply = reply;
+        _lastReply = cleaned;
       });
-      await _speakText(reply);
+      await _speakText(cleaned);
     } else {
+      final reason = _lastAiError ?? 'Aucune réponse du serveur AI';
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('Aucune réponse du serveur AI', style: GoogleFonts.poppins())),
+          SnackBar(content: Text(reason, style: GoogleFonts.poppins())),
         );
       }
     }
@@ -256,12 +323,21 @@ class _LandingPageState extends State<LandingPage> with TickerProviderStateMixin
       },
       onError: (val) {
         if (mounted) {
+          String userMsg = 'Erreur reconnaissance: ${val.errorMsg}';
+          // Friendly mapping for common errors
+          final msg = (val.errorMsg ?? '').toLowerCase();
+          if (msg.contains('no_match') || msg.contains('nomatch') || msg.contains('no speech') || msg.contains('no_speech')) {
+            userMsg = 'Aucune voix reconnue — réessayez en parlant plus fort ou plus près du micro.';
+          } else if (msg.contains('speech_timeout') || msg.contains('timeout')) {
+            userMsg = 'Temps écoulé — la reconnaissance n\'a détecté aucun son.';
+          }
+
           setState(() {
             _status = 'error: ${val.errorMsg}';
             _listening = false;
           });
           ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(content: Text('Erreur reconnaissance: ${val.errorMsg}', style: GoogleFonts.poppins())),
+            SnackBar(content: Text(userMsg, style: GoogleFonts.poppins())),
           );
         }
         _micScaleCtrl.reverse();
@@ -284,16 +360,25 @@ class _LandingPageState extends State<LandingPage> with TickerProviderStateMixin
     _speech.listen(
       onResult: (result) {
         if (!mounted) return;
-        setState(() {
-          _controller.text = result.recognizedWords;
-          _controller.selection = TextSelection.fromPosition(TextPosition(offset: _controller.text.length));
-        });
+        // Only update the controller if the recognized words changed to avoid
+        // repeated identical updates which can look like a duplication in UI.
+        final recognized = result.recognizedWords;
+        if (_controller.text != recognized) {
+          setState(() {
+            _controller.text = recognized;
+            _controller.selection = TextSelection.fromPosition(TextPosition(offset: _controller.text.length));
+          });
+        }
 
         // If final result, stop listening and submit automatically
         try {
           if (result.finalResult) {
-            // stop listening UI/state
-            _speech.stop();
+            // Only submit if we have recognized text
+            final recognizedTrim = result.recognizedWords.trim();
+            // stop listening UI/state (only stop if currently listening)
+            try {
+              _speech.stop();
+            } catch (_) {}
             if (mounted) {
               setState(() {
                 _listening = false;
@@ -301,8 +386,12 @@ class _LandingPageState extends State<LandingPage> with TickerProviderStateMixin
               });
             }
             _micScaleCtrl.reverse();
-            // submit
-            _submitAndAsk();
+            if (recognizedTrim.isNotEmpty) {
+              _submitAndAsk();
+            } else {
+              // Friendly message when nothing was captured
+              if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Aucun texte reconnu — réessayez.', style: GoogleFonts.poppins())));
+            }
           }
         } catch (e) {
           debugPrint('Error handling final result: $e');
@@ -469,6 +558,15 @@ class _LandingPageState extends State<LandingPage> with TickerProviderStateMixin
                                 tooltip: 'Favoris',
                               ),
                               IconButton(onPressed: () => _speakText(_lastReply ?? ''), icon: const Icon(Icons.play_arrow, size: 20), tooltip: 'Écouter'),
+                              IconButton(
+                                onPressed: () async {
+                                  try {
+                                    await _tts.stop();
+                                  } catch (_) {}
+                                },
+                                icon: const Icon(Icons.stop, size: 20),
+                                tooltip: 'Arrêter la lecture',
+                              ),
                             ],
                           ),
                         ],
@@ -816,37 +914,71 @@ class _LandingPageState extends State<LandingPage> with TickerProviderStateMixin
 
   // New Models page
   Widget _buildModels() {
+    Widget modelCard(String id, String title, String desc, IconData icon) {
+      return Card(
+        margin: const EdgeInsets.symmetric(vertical: 8),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+        child: Padding(
+          padding: const EdgeInsets.all(12.0),
+          child: Row(
+            children: [
+              CircleAvatar(backgroundColor: mint.withOpacity(0.14), child: Icon(icon, color: mint)),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(title, style: GoogleFonts.poppins(fontWeight: FontWeight.w600)),
+                    const SizedBox(height: 6),
+                    Text(desc, style: GoogleFonts.poppins(fontSize: 13, color: Colors.grey[700])),
+                    const SizedBox(height: 8),
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.end,
+                      children: [
+                        TextButton(
+                          onPressed: () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => ModelDetail(modelId: id, modelName: title))),
+                          child: Text('Aperçu', style: GoogleFonts.poppins()),
+                        ),
+                        const SizedBox(width: 8),
+                        ElevatedButton(
+                          onPressed: () {
+                            if (id == 'rag') {
+                              Navigator.of(context).push(MaterialPageRoute(builder: (_) => RagPage()));
+                              return;
+                            }
+                            ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Ouvrir $title', style: GoogleFonts.poppins())));
+                          },
+                          child: Text('Try', style: GoogleFonts.poppins()),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
+
     return Padding(
       padding: const EdgeInsets.all(16.0),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Text('Models', style: GoogleFonts.poppins(fontSize: 20, fontWeight: FontWeight.w700)),
-          const SizedBox(height: 12),
-          Text('Choisir le modèle AI', style: GoogleFonts.poppins(fontWeight: FontWeight.w600)),
-          const SizedBox(height: 8),
-          ..._models.map((m) {
-            return RadioListTile<String>(
-              title: Text(m),
-              value: m,
-              groupValue: _selectedModel,
-              onChanged: (v) {
-                if (v == null) return;
-                setState(() => _selectedModel = v);
-                ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Modèle sélectionné: $v', style: GoogleFonts.poppins())));
-              },
-            );
-          }).toList(),
-          const SizedBox(height: 8),
-          ElevatedButton.icon(
-            onPressed: () {
-              // quick demo: show favorites count
-              ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Favoris: ${_favorites.length}', style: GoogleFonts.poppins())));
-            },
-            icon: const Icon(Icons.favorite),
-            label: Text('Voir favoris', style: GoogleFonts.poppins()),
-          ),
-        ],
+      child: SingleChildScrollView(
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text('Models', style: GoogleFonts.poppins(fontSize: 20, fontWeight: FontWeight.w700)),
+            const SizedBox(height: 12),
+            Text('Aperçu des modèles disponibles', style: GoogleFonts.poppins(fontWeight: FontWeight.w600)),
+            const SizedBox(height: 12),
+            modelCard('rag', 'RAG (Retrieval-Augmented Generation)', 'Combine récupération de documents et génération pour réponses précises.', Icons.find_in_page),
+            modelCard('veg_fruit', 'Veg/Fruit Classification', 'Classifie les images de fruits et légumes.', Icons.local_florist),
+            modelCard('fashion', 'Fashion Classification', 'Détecte catégories textiles et styles de vêtements.', Icons.checkroom),
+            modelCard('assistant', 'Assistant AI', 'Assistant conversant multi-tâches (Q&A, résumé, tâches).', Icons.smart_toy),
+            const SizedBox(height: 20),
+            Text('Modèle de génération actuel: $_selectedModel', style: GoogleFonts.poppins(color: Colors.grey[700])),
+          ],
+        ),
       ),
     );
   }

@@ -43,3 +43,4 @@ Thumbs.db
 # Firebase or credentials (if any)
 google-services.json
 GoogleService-Info.plist
+.env

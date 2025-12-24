@@ -16,6 +16,9 @@ dependencies:
   permission_handler: ^12.0.1
   firebase_core: ^4.3.0
   firebase_auth: ^6.1.3
+  file_picker: ^10.3.8
+  http: ^1.6.0
+  flutter_dotenv: ^5.0.2
   # using REST API for Realtime Database to avoid plugin version conflicts
 
 dev_dependencies:
@@ -31,6 +34,7 @@ flutter:
     - assets/arrive.png
     - assets/logreg.png
     - assets/logo.png
+    - .env
 
 flutter_icons:
   android: true

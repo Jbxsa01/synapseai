@@ -1,0 +1,9 @@
+flask
+flask-cors
+python-dotenv
+# Cohere Python client (Chat API)
+cohere>=4.6.0
+# genai is optional; only needed if you want real Gemini calls
+# genai
+python-pptx>=0.6.21
+PyPDF2>=3.0.0
